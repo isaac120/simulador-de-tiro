@@ -6,6 +6,7 @@
 //             0x87 EXPOSICION(u8 modo: 0=auto 1=manual 2=manual gris (IR), u16 exposicion, u8 ganancia 0-64)
 //             0x88 REGISTRO(u16 dir, u8 valor): escribe un registro de la OV5640 y lo reaplica tras cambiar tamano
 //             0x89 LEER_REGISTRO(u16 dir) -> responde 0x06 (u16 dir, u8 valor)   0x8A BORRAR_REGISTROS (vuelve a lo normal)
+//             0x8B ZOOM(u8: 1 o 2), solo en VGA
 //             0x85 PULSO_SOLENOIDE(u16 ms), 0x86 RETROCESO_AL_DISPARAR(u16 ms, 0=apagado)
 #include "esp_camera.h"
 #include "soc/gpio_reg.h"
@@ -95,10 +96,18 @@ void aplicarRegistros() {
   sensor_t *s = esp_camera_sensor_get();
   for (int i = 0; i < nReg; i++) s->set_reg(s, regDir[i], 0xff, regVal[i]);
 }
+uint8_t zoom = 1;   // 2 = recorte central del sensor a la mitad (solo VGA): mismo 640x480 con el doble de detalle
+void aplicarZoom() {
+  if (!camEncendida || zoom != 2 || ancho != 640) return;
+  sensor_t *s = esp_camera_sensor_get();
+  // ventana central 1344x992 de 2624x1952, con binning 2x2: 672x496, menos margen = 640x480. Mismos tiempos de cuadro que VGA.
+  s->set_res_raw(s, 640, 480, 1983, 1471, 16, 8, 2060, 984, 640, 480, true, true);
+}
 void tamano(uint8_t i) {
   framesize_t f = i == 0 ? FRAMESIZE_QQVGA : i == 2 ? FRAMESIZE_VGA : FRAMESIZE_QVGA;
   ancho = i == 0 ? 160 : i == 2 ? 640 : 320; alto = i == 0 ? 120 : i == 2 ? 480 : 240;
   if (camEncendida) esp_camera_sensor_get()->set_framesize(esp_camera_sensor_get(), f);
+  aplicarZoom();
   aplicarExposicion();   // cambiar el tamano reinicia registros del sensor
   aplicarRegistros();
 }
@@ -145,6 +154,10 @@ void comando(uint8_t t, const uint8_t *p, uint32_t n) {
   else if (t == 0x89 && n >= 2 && camEncendida) {
     uint16_t d = p[0] | p[1] << 8; sensor_t *s = esp_camera_sensor_get();
     uint8_t r[3] = {p[0], p[1], (uint8_t)s->get_reg(s, d, 0xff)}; enviar(0x06, r, 3);
+  }
+  else if (t == 0x8B && n >= 1) {
+    zoom = p[0] == 2 ? 2 : 1;
+    if (camEncendida) tamano(ancho == 160 ? 0 : ancho == 640 ? 2 : 1);
   }
   else if (t == 0x8A) { nReg = 0; if (camEncendida) tamano(ancho == 160 ? 0 : ancho == 640 ? 2 : 1); }
   else if (t == 0x85 && n >= 2) pulsoSolenoide(p[0] | p[1] << 8);

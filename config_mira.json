@@ -1,6 +1,6 @@
 {
  "senales": 2,
  "eje": "horizontal",
- "invertir_x": true,
- "invertir_y": false
+ "invertir_x": false,
+ "invertir_y": true
 }

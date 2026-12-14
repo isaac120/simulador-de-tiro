@@ -9,7 +9,8 @@ import serial
 from PIL import Image, ImageTk
 from ver_camara import buscar_puerto, enviar, calcular_mira, leer_config, guardar_config
 
-EXPOSICION, GANANCIA, UMBRAL = 60, 0, 120          # mismos valores que el modo "LEDs rojos" del visor
+EXPOSICION, GANANCIA, UMBRAL = 60, 0, 80           # exposicion y ganancia: las del modo "LEDs rojos" del visor
+ROJEZ = 15                                         # cuanto mas rojo que verde que su alrededor debe ser un LED
 RELOJ_RAPIDO = (0x3035, 0x21)                      # OV5640: divisor del reloj 4 -> 2 = ~16 FPS en vez de 8 (exposicion x2 para compensar)
 ESTABILIZACION = 2                                 # 0 = temblor real sin filtrar; mas alto = mas estable (y mas lento)
 
@@ -31,26 +32,22 @@ RETENCION = 0.3                                    # segundos que se conserva la
 
 
 def detectar_rojo(a, umbral):
-    """Centros de las luces rojas (mismo criterio que ver_camara en modo LEDs rojos)."""
-    a = a.astype(np.int16)
-    peso = np.clip(a[..., 0] - np.maximum(a[..., 1], a[..., 2]), 0, 255)
-    m = (a[..., 0] >= umbral) & (peso > 25)            # LED lejano: casi blanco con un poco de rojo
-    sat = a.min(axis=2) >= 230                               # centro del LED quemado a blanco: cuenta si toca rojo
-    m |= sat & cv2.dilate(m.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool)
-    k = max(5, a.shape[1] // 20) | 1                     # LEDs pegados (~33 px a 640) cuentan como una senal: se promedian
-    junto = cv2.dilate(m.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
-    n, lab, st, _ = cv2.connectedComponentsWithStats(junto, connectivity=8)
+    """Centros de las luces rojas, de la mas fuerte a la mas debil. Un LED lejano mide 2-4 px y sale casi blanco:
+    se busca un punto pequeno mas rojo que lo que lo rodea, no un rojo puro."""
+    rg = np.clip(a[..., 0].astype(np.int16) - a[..., 1], 0, 255).astype(np.uint8)
+    punto = cv2.morphologyEx(rg, cv2.MORPH_TOPHAT, np.ones((11, 11), np.uint8))   # quita fondo y zonas grandes
+    m = ((punto >= ROJEZ) & (a[..., 0] >= umbral)).astype(np.uint8)
+    n, lab, st, _ = cv2.connectedComponentsWithStats(cv2.dilate(m, np.ones((3, 3), np.uint8)), connectivity=8)
     r = []
     for i in range(1, n):
-        x0, y0, an, al = st[i][:4]
+        x0, y0, an, al, area = st[i]
+        if area > 150: continue                                  # demasiado grande para ser un LED
         caja = (slice(y0, y0 + al), slice(x0, x0 + an))
-        mm = (lab[caja] == i) & m[caja]
-        ar = int(mm.sum())
-        if ar < 2: continue
-        w = peso[caja][mm].astype(np.float64) + 1
+        mm = (lab[caja] == i) & (m[caja] > 0)
+        w = punto[caja][mm].astype(np.float64)
         ys, xs = np.nonzero(mm)
-        r.append((float(x0 + (xs * w).sum() / w.sum()), float(y0 + (ys * w).sum() / w.sum()), ar))
-    return sorted(r, key=lambda p: -p[2])
+        r.append((float(w.sum()), float(x0 + (xs * w).sum() / w.sum()), float(y0 + (ys * w).sum() / w.sum()), int(mm.sum())))
+    return [(x, y, ar) for _, x, y, ar in sorted(r, reverse=True)]
 
 
 class Camara(threading.Thread):
@@ -84,6 +81,7 @@ class Camara(threading.Thread):
                     if img is None: continue
                     rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
                     luces = detectar_rojo(rgb, s.umbral)
+                    if s.cfg["senales"] == 2: luces = luces[:2]   # un LED por lado: los 2 puntos mas fuertes
                     ap = calcular_mira(luces, rgb.shape[1], rgb.shape[0], s.cfg)
                     if ap:
                         u, v = ap[0], ap[1]
@@ -159,6 +157,9 @@ class Simulador:
                  fg="#888", bg="#111", justify="left").pack(anchor="w", pady=(2, 0))
         tk.Checkbutton(opc, text="Retroceso (solenoide 30 ms)", variable=s.retroceso, command=s.enviar_retroceso,
                        selectcolor="#333", activebackground="#111", **osc).pack(anchor="w", pady=(6, 0))
+        s.v_zoom = tk.BooleanVar(value=True)
+        tk.Checkbutton(opc, text="Zoom 2x de la cámara  (tecla Z)", variable=s.v_zoom, command=s.enviar_zoom,
+                       selectcolor="#333", activebackground="#111", **osc).pack(anchor="w")
         tk.Label(opc, text="Señales", **osc).pack(anchor="w", pady=(8, 0))
         tk.Radiobutton(opc, text="2 señales (LEDs juntos se promedian)", variable=s.v_sen, value=2, **op).pack(anchor="w")
         tk.Radiobutton(opc, text="3 o 4 LEDs en las esquinas", variable=s.v_sen, value=3, **op).pack(anchor="w")
@@ -177,6 +178,7 @@ class Simulador:
             w.bind("<space>", lambda e: s.disparar(raton=True)); w.bind("<F11>", lambda e: s.pantalla_completa())
             w.bind("<Escape>", lambda e: s.tir.attributes("-fullscreen", False))
             w.bind("c", lambda e: s.calibrar()); w.bind("r", lambda e: s.nueva_serie()); w.bind("m", lambda e: s.alternar_mira())
+            w.bind("z", lambda e: (s.v_zoom.set(not s.v_zoom.get()), s.enviar_zoom()))
             w.bind("x", lambda e: (s.v_ix.set(not s.v_ix.get()), s.cambiar_config())); w.bind("y", lambda e: (s.v_iy.set(not s.v_iy.get()), s.cambiar_config()))
             w.protocol("WM_DELETE_WINDOW", s.cerrar)
         s.conectar(); s.dibujar_blanco(); s.bucle()
@@ -196,7 +198,14 @@ class Simulador:
         s.cam.start()
         enviar(s.ser, 0x81, b"\x01"); enviar(s.ser, 0x82, b"\x02")
         enviar(s.ser, 0x87, struct.pack("<BHB", 1, EXPOSICION, GANANCIA)); enviar(s.ser, 0x88, struct.pack("<HB", *RELOJ_RAPIDO))
-        s.enviar_retroceso()
+        s.enviar_retroceso(); s.enviar_zoom()
+
+    def enviar_zoom(s):
+        if not s.ser: return
+        enviar(s.ser, 0x8B, b"\x02" if s.v_zoom.get() else b"\x01")
+        if s.cam:
+            s.cam.mira = None
+            if s.cam.grab: s.cam.grab[1].write(f"{time.time():.3f};zoom;{2 if s.v_zoom.get() else 1}\n")
 
     def enviar_retroceso(s):
         if s.ser: enviar(s.ser, 0x86, struct.pack("<H", 30 if s.retroceso.get() else 0))
@@ -290,7 +299,7 @@ class Simulador:
                 s.cam.parar.set()
                 if s.cam.grab: time.sleep(0.2); s.cam.grab[1].close()
             if s.ser:
-                enviar(s.ser, 0x86, b"\x00\x00"); enviar(s.ser, 0x8A); enviar(s.ser, 0x87, bytes(4)); enviar(s.ser, 0x81, b"\x00"); time.sleep(0.1); s.ser.close()
+                enviar(s.ser, 0x86, b"\x00\x00"); enviar(s.ser, 0x8A); enviar(s.ser, 0x8B, b"\x01"); enviar(s.ser, 0x87, bytes(4)); enviar(s.ser, 0x81, b"\x00"); time.sleep(0.1); s.ser.close()
         except Exception: pass
         s.root.destroy()
 
