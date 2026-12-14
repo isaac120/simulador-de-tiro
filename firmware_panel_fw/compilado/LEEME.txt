@@ -1,0 +1,4 @@
+panel_fw con zoom 2x, compilado el 2026-12-14 para ESP32-S3 (16 MB, core esp32 3.3.13).
+Es el que se cargo en la placa. Para volver a cargarlo:
+
+  esptool --chip esp32s3 --port COM7 write-flash 0 panel_fw_zoom2x_completo_16MB.bin
