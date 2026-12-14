@@ -1,0 +1,5 @@
+Firmware que tenia la placa antes de panel_fw (ARMA_ESP32 v1), ESP32-S3 16 MB, copiado el 2026-12-14.
+Se borraron de la copia la zona nvs (guarda claves Wi-Fi) y coredump; el programa esta completo.
+
+Para volver a cargarlo:
+  esptool --chip esp32s3 --port COM7 write-flash 0 firmware_anterior_ARMA_ESP32_16MB.bin
