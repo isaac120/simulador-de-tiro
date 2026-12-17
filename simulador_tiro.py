@@ -2,8 +2,15 @@
 Dos ventanas: la del TIRADOR (blanco, va en la pantalla con los LEDs) y la del INSTRUCTOR (impactos, puntaje, camara).
 Dispara con el gatillo real (evento 0x02 del firmware panel_fw). Para probar sin camara: clic en el blanco o barra espaciadora.
 Requiere: pip install pyserial pillow opencv-python numpy. Cierra "Ver cámara" y el panel antes (comparten el puerto).
-Teclas: F11 pantalla completa del tirador, C calibrar (apunta al centro del blanco), R nueva serie, M mostrar/ocultar mira."""
-import binascii, ctypes, math, os, struct, sys, threading, time, tkinter as tk
+Teclas: F11 pantalla completa del tirador, K calibracion exacta (9 puntos), C ajuste rapido al centro, R nueva serie,
+M mostrar/ocultar mira.
+
+Calibracion exacta: la camara va en el canon, alineada mas o menos con el alza y el guion. Para que el impacto caiga
+donde apuntan los organos de punteria, el tirador apunta con el alza y el guion a 9 puntos que aparecen en su pantalla
+y dispara en cada uno. Con esas 9 parejas (lo que mide la camara -> donde apuntaba de verdad) se calcula una
+correccion (homografia) que se guarda en config_mira.json. No centra los tiros: corrige la diferencia entre la camara
+y la punteria, y despues cada tiro cae donde se apunto."""
+import binascii, collections, ctypes, math, os, struct, sys, threading, time, tkinter as tk
 import numpy as np, cv2
 import serial
 from PIL import Image, ImageTk
@@ -29,6 +36,14 @@ class UnEuro:
         return float(s.x[0]), float(s.x[1])
 ANILLOS = 10
 RETENCION = 0.3                                    # segundos que se conserva la mira si un cuadro pierde las luces
+PUNTOS_CAL = [(x, y) for y in (0.15, 0.5, 0.85) for x in (0.15, 0.5, 0.85)]   # 9 puntos de la calibracion exacta
+VENTANA_CAL = 0.5                                  # segundos de lecturas antes del disparo que se promedian en cada punto
+
+
+def aplicar_h(H, u, v):
+    """Aplica la homografia de calibracion a un punto (u, v)."""
+    p = H @ np.array([u, v, 1.0])
+    return float(p[0] / p[2]), float(p[1] / p[2])
 
 
 def detectar_rojo(a, umbral):
@@ -56,6 +71,7 @@ class Camara(threading.Thread):
         super().__init__(daemon=True)
         s.ser, s.al_disparar, s.parar, s.cfg = ser, al_disparar, threading.Event(), cfg
         s.mira = None; s.luces = []; s.cuadro = None; s.fps = 0.0; s.t_mira = 0.0; s.grab = None; s.ncuadro = 0; s.filtro = UnEuro(); s.estab = ESTABILIZACION; s.umbral = UMBRAL; s.desconectada = False
+        s.hist = collections.deque(maxlen=60)        # lecturas crudas (tiempo, u, v) para la calibracion
 
     def run(s):
         buf = bytearray(); n = 0; t0 = time.time()
@@ -85,6 +101,7 @@ class Camara(threading.Thread):
                     ap = calcular_mira(luces, rgb.shape[1], rgb.shape[0], s.cfg)
                     if ap:
                         u, v = ap[0], ap[1]
+                        s.hist.append((time.time(), u, v))
                         if s.mira and abs(u - s.mira[0]) + abs(v - s.mira[1]) > 0.3: s.mira = None   # salto grande: sin suavizar
                         u, v = s.filtro(u, v, s.estab)
                         s.mira = (u, v); s.t_mira = time.time()
@@ -117,6 +134,8 @@ class Simulador:
         s.impactos = []                       # (u, v, puntos) en coordenadas del blanco (0-1 de la ventana del tirador)
         s.calib = (0.0, 0.0); s.mostrar_mira = True; s.pendiente = 0; s.retroceso = tk.BooleanVar(value=False)
         s.mira_mouse = None; s.ultimo_disparo = 0.0
+        s.cal = None                          # calibracion exacta en curso: {"i": punto, "med": [(u, v)...]}
+        s.H = None                            # homografia guardada (camara -> punteria)
 
         # ---------- ventana del TIRADOR
         s.tir = tk.Toplevel(root); s.tir.title("Tirador"); s.tir.configure(bg="black")
@@ -143,6 +162,7 @@ class Simulador:
         s.lista = tk.Label(der, text="", font=("Consolas", 11), fg="#7CFC9A", bg="#111", justify="left"); s.lista.pack(anchor="w", pady=8)
 
         s.cfg = leer_config()
+        if s.cfg.get("calibracion"): s.H = np.array(s.cfg["calibracion"], dtype=float)
         s.v_sen = tk.IntVar(value=s.cfg["senales"]); s.v_eje = tk.StringVar(value=s.cfg["eje"])
         s.v_ix = tk.BooleanVar(value=s.cfg["invertir_x"]); s.v_iy = tk.BooleanVar(value=s.cfg["invertir_y"])
         op = dict(selectcolor="#333", activebackground="#111", command=s.cambiar_config, **osc)
@@ -150,10 +170,12 @@ class Simulador:
         ejes.pack(anchor="w", fill="x")
         tk.Checkbutton(ejes, text="Invertir eje X  (tecla X)", variable=s.v_ix, font=("Segoe UI", 11), **op).pack(anchor="w")
         tk.Checkbutton(ejes, text="Invertir eje Y  (tecla Y)", variable=s.v_iy, font=("Segoe UI", 11), **op).pack(anchor="w")
-        for t, f in (("Nueva serie (R)", s.nueva_serie), ("Calibrar centro (C)", s.calibrar), ("Borrar calibración", s.borrar_calib),
+        tk.Button(opc, text="Calibración exacta, 9 puntos (K)", command=s.empezar_cal, width=32, anchor="w",
+                  bg="#FFD866", font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(6, 2))
+        for t, f in (("Nueva serie (R)", s.nueva_serie), ("Ajuste rápido al centro (C)", s.calibrar), ("Borrar calibración", s.borrar_calib),
                      ("Mostrar/ocultar mira al tirador (M)", s.alternar_mira), ("Pantalla completa tirador (F11)", s.pantalla_completa)):
             tk.Button(opc, text=t, command=f, width=32, anchor="w").pack(anchor="w", pady=2)
-        tk.Label(opc, text="Calibrar: el tirador apunta al centro del blanco\ny presionas C o el botón.",
+        tk.Label(opc, text="Calibración exacta: el tirador apunta con alza y guion\na cada punto que aparece y dispara. Esc cancela.",
                  fg="#888", bg="#111", justify="left").pack(anchor="w", pady=(2, 0))
         tk.Checkbutton(opc, text="Retroceso (solenoide 30 ms)", variable=s.retroceso, command=s.enviar_retroceso,
                        selectcolor="#333", activebackground="#111", **osc).pack(anchor="w", pady=(6, 0))
@@ -176,7 +198,8 @@ class Simulador:
         s.v_est.set(ESTABILIZACION); s.v_est.pack(anchor="w")
         for w in (root, s.tir):
             w.bind("<space>", lambda e: s.disparar(raton=True)); w.bind("<F11>", lambda e: s.pantalla_completa())
-            w.bind("<Escape>", lambda e: s.tir.attributes("-fullscreen", False))
+            w.bind("<Escape>", lambda e: s.cancelar_cal() if s.cal else s.tir.attributes("-fullscreen", False))
+            w.bind("k", lambda e: s.empezar_cal())
             w.bind("c", lambda e: s.calibrar()); w.bind("r", lambda e: s.nueva_serie()); w.bind("m", lambda e: s.alternar_mira())
             w.bind("z", lambda e: (s.v_zoom.set(not s.v_zoom.get()), s.enviar_zoom()))
             w.bind("x", lambda e: (s.v_ix.set(not s.v_ix.get()), s.cambiar_config())); w.bind("y", lambda e: (s.v_iy.set(not s.v_iy.get()), s.cambiar_config()))
@@ -213,7 +236,9 @@ class Simulador:
     # ---------- logica
     def mira(s):
         """Punto de mira corregido (u, v) o None. Con camara manda la camara; sin luces, el mouse."""
-        if s.cam and s.cam.mira: return s.cam.mira[0] - s.calib[0], s.cam.mira[1] - s.calib[1]
+        if s.cam and s.cam.mira:
+            u, v = aplicar_h(s.H, *s.cam.mira) if s.H is not None else s.cam.mira
+            return u - s.calib[0], v - s.calib[1]
         return s.mira_mouse
 
     def puntos(s, u, v):
@@ -222,6 +247,7 @@ class Simulador:
         return max(0, ANILLOS - int(d / r * ANILLOS)) if d <= r else 0
 
     def disparar(s, raton=False):
+        if s.cal: s.punto_cal(); return
         m = s.mira_mouse if raton and not (s.cam and s.cam.mira) else s.mira()
         if time.time() - s.ultimo_disparo < 0.15: return        # evita dobles (clic + gatillo)
         s.ultimo_disparo = time.time()
@@ -232,14 +258,47 @@ class Simulador:
         s.lienzo.configure(bg="#3a2a10"); s.tir.after(60, lambda: s.lienzo.configure(bg="#0b0f0b"))   # destello
 
     def calibrar(s):
-        if s.cam and s.cam.mira: s.calib = (s.cam.mira[0] - 0.5, s.cam.mira[1] - 0.5)
+        """Ajuste rapido: corrige solo el desplazamiento, con el tirador apuntando al centro."""
+        m = s.mira()
+        if m: s.calib = (s.calib[0] + m[0] - 0.5, s.calib[1] + m[1] - 0.5)
+
+    # ---------- calibracion exacta de 9 puntos
+    def empezar_cal(s):
+        s.cal = {"i": 0, "med": []}; s.msg_cal = ""; s.dibujar_blanco()
+
+    def cancelar_cal(s):
+        s.cal = None; s.msg_cal = "calibración cancelada"; s.dibujar_blanco()
+
+    def punto_cal(s):
+        if time.time() - s.ultimo_disparo < 0.4: return
+        s.ultimo_disparo = time.time()
+        if not s.cam: s.msg_cal = "sin cámara no se puede calibrar"; return
+        t = time.time(); lect = [(u, v) for tt, u, v in list(s.cam.hist) if t - tt <= VENTANA_CAL]
+        if len(lect) < 3: s.msg_cal = "no veo las señales: apunta otra vez y dispara"; return
+        s.cal["med"].append(tuple(np.median(np.array(lect), axis=0)))
+        s.cal["i"] += 1; s.msg_cal = ""
+        if s.cal["i"] >= len(PUNTOS_CAL): s.terminar_cal()
+        else: s.dibujar_blanco()
+
+    def terminar_cal(s):
+        med = np.float32(s.cal["med"]); obj = np.float32(PUNTOS_CAL)
+        H, _ = cv2.findHomography(med, obj, 0)
+        s.cal = None
+        if H is None: s.msg_cal = "no pude calcular la calibración: repítela"; s.dibujar_blanco(); return
+        err = [math.hypot(*(np.array(aplicar_h(H, *m)) - o)) for m, o in zip(med, obj)]
+        s.H = H; s.calib = (0.0, 0.0)
+        s.cfg["calibracion"] = H.tolist(); guardar_config(s.cfg)
+        s.msg_cal = f"calibración lista: error medio {np.mean(err) * 100:.1f}% (máx {max(err) * 100:.1f}%) del ancho"
+        s.dibujar_blanco()
 
     def cambiar_config(s):
         s.cfg.update(senales=s.v_sen.get(), eje=s.v_eje.get(), invertir_x=s.v_ix.get(), invertir_y=s.v_iy.get())
-        guardar_config(s.cfg); s.calib = (0.0, 0.0)          # la calibracion anterior ya no vale
+        s.cfg.pop("calibracion", None); s.H = None           # la calibracion anterior ya no vale
+        guardar_config(s.cfg); s.calib = (0.0, 0.0)
         if s.cam: s.cam.mira = None
 
-    def borrar_calib(s): s.calib = (0.0, 0.0)
+    def borrar_calib(s):
+        s.calib = (0.0, 0.0); s.H = None; s.cfg.pop("calibracion", None); guardar_config(s.cfg)
     def nueva_serie(s): s.impactos = []; s.dibujar_blanco(); s.actualizar_lista()
     def alternar_mira(s): s.mostrar_mira = not s.mostrar_mira
     def pantalla_completa(s): s.tir.attributes("-fullscreen", not s.tir.attributes("-fullscreen"))
@@ -259,7 +318,14 @@ class Simulador:
             c.create_oval(x - rad, y - rad, x + rad, y + rad, fill="#ff3030" if ult else "#d08020", outline="white", tags="blanco")
 
     def dibujar_blanco(s):
-        s.blanco(s.lienzo, max(1, s.lienzo.winfo_width()), max(1, s.lienzo.winfo_height()))
+        w, h = max(1, s.lienzo.winfo_width()), max(1, s.lienzo.winfo_height())
+        if s.cal:                                   # pantalla de calibracion: solo el punto al que hay que apuntar
+            s.lienzo.delete("blanco"); x, y = PUNTOS_CAL[s.cal["i"]][0] * w, PUNTOS_CAL[s.cal["i"]][1] * h; r = max(14, h / 30)
+            s.lienzo.create_oval(x - r, y - r, x + r, y + r, fill="#eee", outline="", tags="blanco")
+            s.lienzo.create_oval(x - r / 3, y - r / 3, x + r / 3, y + r / 3, fill="#111", outline="", tags="blanco")
+            s.lienzo.create_text(w / 2, h - 30, text=f"Calibración {s.cal['i'] + 1} de {len(PUNTOS_CAL)}: apunte con el alza y el guion al punto y dispare",
+                                 fill="#FFD866", font=("Segoe UI", max(12, int(h / 45))), tags="blanco")
+        else: s.blanco(s.lienzo, w, h)
         s.blanco(s.mini, max(1, s.mini.winfo_width()), max(1, s.mini.winfo_height()))
 
     def actualizar_lista(s):
@@ -274,7 +340,7 @@ class Simulador:
         w, h = s.lienzo.winfo_width(), s.lienzo.winfo_height()
         mw, mh = s.mini.winfo_width(), s.mini.winfo_height()
         if (w, h, mw, mh) != getattr(s, "_tam", None): s._tam = (w, h, mw, mh); s.dibujar_blanco()
-        for c, cw, ch, ver in ((s.lienzo, w, h, s.mostrar_mira), (s.mini, mw, mh, True)):
+        for c, cw, ch, ver in ((s.lienzo, w, h, s.mostrar_mira and not s.cal), (s.mini, mw, mh, True)):
             c.delete("mira"); m = s.mira()
             if m and ver:
                 x, y = m[0] * cw, m[1] * ch; k = max(10, ch / 30)
@@ -285,7 +351,10 @@ class Simulador:
             else:
                 n = len(s.cam.luces)
                 s.estado.config(text=f"{s.puerto} · {s.cam.fps:.0f} FPS · señales: {n}" + ("" if s.cam.mira else f"  (necesito {s.cfg['senales'] if s.cfg['senales'] == 2 else '3 o 4'})")
-                                + (f"\nGRABANDO cuadro {s.cam.ncuadro}" if s.cam.grab else "") + ("\ncalibrado" if s.calib != (0.0, 0.0) else "\nsin calibrar"))
+                                + (f"\nGRABANDO cuadro {s.cam.ncuadro}" if s.cam.grab else "") + (f"\nCALIBRANDO punto {s.cal['i'] + 1} de {len(PUNTOS_CAL)}" if s.cal else
+                                   "\ncalibración exacta" + (" + ajuste al centro" if s.calib != (0.0, 0.0) else "") if s.H is not None else
+                                   "\najuste al centro" if s.calib != (0.0, 0.0) else "\nsin calibrar")
+                                + (f"\n{s.msg_cal}" if getattr(s, "msg_cal", "") else ""))
             if s.cam.cuadro is not None and getattr(s, "_ult", None) is not s.cam.cuadro:
                 s._ult = img = s.cam.cuadro; a = cv2.resize(img, (320, 240))
                 for x, y, _ in s.cam.luces: cv2.circle(a, (int(x / 2), int(y / 2)), 7, (0, 255, 0), 1)
