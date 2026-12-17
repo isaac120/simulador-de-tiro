@@ -7,7 +7,7 @@ Ver camara.bat                -> visor de la camara en modo "LEDs rojos" (para a
 Antes: cierra cualquier otro programa que use el puerto de la placa (COM7).
 Requiere Python con: pip install pyserial pillow opencv-python numpy
 
-Teclas del simulador: espacio = disparar (sin gatillo), C = calibrar centro, R = nueva serie,
+Teclas del simulador: espacio = disparar (sin gatillo), K = calibracion exacta (9 puntos), C = ajuste rapido al centro, R = nueva serie,
 M = mostrar/ocultar mira al tirador, X / Y = invertir ejes, F11 = pantalla completa del tirador.
 La configuracion de la mira (2 senales, eje, inversiones) se guarda en config_mira.json.
 
